@@ -32,6 +32,11 @@ def expect_async(expecter, timeout=None):
     except asyncio.TimeoutError as e:
         transport.pause_reading()
         return expecter.timeout(e)
+    except asyncio.CancelledError:
+        # The waiting coroutine was cancelled before any consumption; a
+        # private wait must still suppress the output already read.
+        expecter.spawn._audit_cancelled(expecter.private)
+        raise
 
 
 @asyncio.coroutine
@@ -76,11 +81,14 @@ class PatternWaiter(asyncio.Protocol):
     def data_received(self, data):
         spawn = self.expecter.spawn
         s = spawn._decoder.decode(data)
-        spawn._log(s, "read")
+        # In audit mode read logging is deferred until consumption; in the
+        # default mode this is the historical immediate log write.
+        spawn._audit_log_read(s)
 
         if self.fut.done():
             spawn._before.write(s)
             spawn._buffer.write(s)
+            spawn._audit_data_written(s)
             return
 
         try:

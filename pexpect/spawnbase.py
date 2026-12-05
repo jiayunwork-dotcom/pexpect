@@ -6,6 +6,7 @@ import re
 import errno
 from .exceptions import ExceptionPexpect, EOF, TIMEOUT
 from .expect import Expecter, searcher_string, searcher_re
+from .audit import ExpectAuditTransaction
 
 PY3 = (sys.version_info[0] >= 3)
 text_type = str if PY3 else unicode
@@ -31,7 +32,16 @@ class SpawnBase(object):
     flag_eof = False
 
     def __init__(self, timeout=30, maxread=2000, searchwindowsize=None,
-                 logfile=None, encoding=None, codec_errors='strict'):
+                 logfile=None, encoding=None, codec_errors='strict',
+                 audit_expect=False):
+        # audit_expect is a strict boolean switch. Validate before any
+        # subclass starts the child process (see spawn.__init__).
+        if not isinstance(audit_expect, bool):
+            raise ValueError(
+                "audit_expect must be a bool (True or False), got %s: %r"
+                % (type(audit_expect).__name__, audit_expect))
+        self.audit_expect = audit_expect
+
         self.stdin = sys.stdin
         self.stdout = sys.stdout
         self.stderr = sys.stderr
@@ -124,6 +134,19 @@ class SpawnBase(object):
         # untrimmed buffer, used to create the before attribute.
         self._before = self.buffer_type()
 
+        # ---- expect audit / private-wait machinery --------------------
+        # Privacy mask aligned one flag per character with self._before:
+        # a 1 marks output that must never be written to a read log.
+        # It is empty and the hooks below are inert when audit_expect is
+        # False, preserving the historical read-time logging behavior.
+        self._audit_mask = bytearray()
+        # The active ExpectAuditTransaction, or None.
+        self._audit_tx = None
+        # True while an Expecter loop is reading on behalf of an expect
+        # call (so its own read_nonblocking() may bypass the direct-read
+        # guard that applies while a transaction is open).
+        self._audit_expect_read_active = False
+
     def _log(self, s, direction):
         if self.logfile is not None:
             self.logfile.write(s)
@@ -132,6 +155,241 @@ class SpawnBase(object):
         if second_log is not None:
             second_log.write(s)
             second_log.flush()
+
+    # ------------------------------------------------------------------
+    # Expect audit transactions and private waits
+    #
+    # When audit_expect is False (the default) all of the hooks below are
+    # inert and reads are logged immediately, exactly as in upstream
+    # pexpect.  When it is True, read logging is deferred until output is
+    # consumed by an expect wait:
+    #
+    #   * a public wait logs the consumable (non-private) runs of the
+    #     consumed span, in original order, once to logfile and
+    #     logfile_read;
+    #   * a private wait never logs its consumed span;
+    #   * a timeout / async cancellation consumes nothing, but a private
+    #     one marks all already-read pending output as permanently private;
+    #   * an open transaction diverts log records into the transaction and
+    #     records the chunks read so rollback can rebuild the stream.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_private(private, audit_expect):
+        if not isinstance(private, bool):
+            raise ValueError(
+                "private must be a bool (True or False), got %s: %r"
+                % (type(private).__name__, private))
+        if private and not audit_expect:
+            raise ValueError(
+                "private=True is only supported when the spawn was created "
+                "with audit_expect=True")
+
+    def _audit_check_direct_read(self):
+        """Guard direct ``read_nonblocking()`` calls during a probe.
+
+        Expect loops set ``_audit_expect_read_active`` around their own
+        read, so only caller-initiated reads are rejected.
+        """
+        if self._audit_tx is not None and not self._audit_expect_read_active:
+            raise RuntimeError(
+                "read_nonblocking() was called directly while an expect "
+                "audit transaction is active. Drive the probe with "
+                "expect(), expect_exact() or expect_list(), then call "
+                "commit() or rollback() on the transaction")
+
+    def _audit_log_read(self, s):
+        """Log decoded child output at the read boundary.
+
+        In audit mode logging is deferred to consumption (see
+        :meth:`_audit_consume`); otherwise this is the historical
+        immediate ``_log(s, 'read')`` call.
+        """
+        if self.audit_expect:
+            return
+        self._log(s, 'read')
+
+    def _audit_data_written(self, data):
+        """Account for decoded output appended to the canonical ``_before``.
+
+        Keeps the privacy mask aligned with ``_before`` and records the
+        chunk in the active transaction's rollback stream.
+        """
+        if not self.audit_expect:
+            return
+        self._audit_mask.extend(b'\x00' * len(data))
+        tx = self._audit_tx
+        if tx is not None:
+            tx._note_read(data)
+
+    def _audit_public_runs(self, text, length):
+        """Return the non-private slices of ``text[:length]`` in order."""
+        mask = self._audit_mask
+        runs = []
+        i = 0
+        while i < length:
+            if mask[i]:
+                i += 1
+                continue
+            j = i + 1
+            while j < length and not mask[j]:
+                j += 1
+            runs.append(text[i:j])
+            i = j
+        return runs
+
+    def _audit_emit_read(self, record):
+        """Deliver one public read-log record now or queue it for commit."""
+        tx = self._audit_tx
+        if tx is not None:
+            tx._add_log(record)
+        else:
+            self._log(record, 'read')
+
+    def _audit_consume(self, text, private):
+        """Account for a contiguous prefix of pending output being consumed.
+
+        ``text`` is the consumed output: ``before + after`` on a match and
+        ``before`` on EOF (which consumes every remaining byte).  The first
+        ``len(text)`` entries of ``_audit_mask`` hold privacy judgments that
+        already applied to that prefix (from an earlier private timeout or
+        from a rolled-back probe).
+        """
+        if not self.audit_expect:
+            return
+        length = len(text)
+        mask = self._audit_mask
+        if length > len(mask):
+            # Defensive alignment for any read path that wrote _before
+            # without going through _audit_data_written.
+            mask.extend(b'\x00' * (length - len(mask)))
+
+        tx = self._audit_tx
+        if private:
+            # This wait itself judges the whole consumed span private.
+            if tx is not None:
+                tx._note_consume(length, True)
+            mask[:length] = b'\x01' * length
+        else:
+            if tx is not None:
+                tx._note_consume(length, False)
+            # Log only the recordable runs, preserving original order.
+            for run in self._audit_public_runs(text, length):
+                if run:
+                    self._audit_emit_read(run)
+
+        # Expecter has replaced _before with the unconsumed tail; drop the
+        # mask prefix so the mask stays aligned with the new buffer.
+        del mask[:length]
+
+    def _audit_timeout(self, private):
+        """Account for a wait that ended without consuming output.
+
+        Covers both a raised TIMEOUT and a TIMEOUT pattern returned as an
+        index.  A private timeout/cancellation suppresses all output that
+        has already been read but remains unconsumed.
+        """
+        if not self.audit_expect:
+            return
+        pending = len(self._before.getvalue())
+        mask = self._audit_mask
+        if pending > len(mask):
+            mask.extend(b'\x00' * (pending - len(mask)))
+        if private and pending:
+            mask[:pending] = b'\x01' * pending
+            tx = self._audit_tx
+            if tx is not None:
+                tx._note_private_pending(pending)
+
+    def _audit_cancelled(self, private):
+        """Async wait was cancelled before any consumption."""
+        self._audit_timeout(private)
+
+    def begin_expect_audit(self):
+        """Begin a tentative probe (audit transaction) of the child stream.
+
+        Returns an :class:`~pexpect.audit.ExpectAuditTransaction`; use
+        ``tx.commit()`` to keep the branch and deliver the held logs or
+        ``tx.rollback()`` to discard it and restore the starting state.
+
+        Raises :class:`RuntimeError` when audit support was not enabled
+        with ``audit_expect=True`` at construction or when a transaction is
+        already active.
+        """
+        if not self.audit_expect:
+            raise RuntimeError(
+                "begin_expect_audit() requires a spawn created with "
+                "audit_expect=True")
+        if self._audit_tx is not None:
+            raise RuntimeError(
+                "an expect audit transaction is already active; call "
+                "commit() or rollback() on the existing transaction first")
+        tx = ExpectAuditTransaction(self)
+        self._audit_tx = tx
+        return tx
+
+    def _audit_commit(self, tx):
+        if self._audit_tx is not tx:
+            raise RuntimeError(
+                "the transaction is not the active expect audit transaction")
+        # Deliver the held public read logs in original order, once each,
+        # to both logfile and logfile_read (via the normal _log path).
+        for record in tx._pending_logs:
+            self._log(record, 'read')
+        tx._pending_logs = []
+        self._audit_tx = None
+        # Buffer position and the four result attributes are intentionally
+        # left exactly as the probe's last wait left them: progress kept.
+
+    def _audit_rollback(self, tx):
+        if self._audit_tx is not tx:
+            raise RuntimeError(
+                "the transaction is not the active expect audit transaction")
+        snapshot = tx._snapshot
+
+        # Rebuild the pending stream as the start snapshot plus every
+        # chunk read during the probe, so probe output is matchable again
+        # in original order (even after EOF).
+        start_text = snapshot['before_text']
+        if isinstance(start_text, bytes):
+            stream = start_text + b''.join(tx._read_chunks)
+        else:
+            stream = start_text + ''.join(tx._read_chunks)
+
+        self._before = self.buffer_type()
+        self._before.write(stream)
+        self._buffer = self.buffer_type()
+        self._buffer.write(stream)
+
+        # Restore the privacy mask computed for the rebuilt stream; private
+        # judgments made during the probe survive the rollback.
+        mask = bytearray(tx._private_mask)
+        if len(mask) < len(stream):
+            mask.extend(b'\x00' * (len(stream) - len(mask)))
+        elif len(mask) > len(stream):
+            del mask[len(stream):]
+        self._audit_mask = mask
+
+        # Restore the four result attributes to their start values.
+        self.before = snapshot['before']
+        self.after = snapshot['after']
+        self.match = snapshot['match']
+        self.match_index = snapshot['match_index']
+
+        tx._pending_logs = []
+        self._audit_tx = None
+
+    def _audit_close(self):
+        """Withdraw an unfinished transaction when the child is closed."""
+        tx = self._audit_tx
+        if tx is None:
+            return
+        try:
+            tx.rollback()
+        except RuntimeError:
+            # The transaction may have been ended concurrently; just make
+            # sure the spawn no longer references it.
+            self._audit_tx = None
 
     # For backwards compatibility, in bytes mode (when encoding is None)
     # unicode is accepted for send and expect. Unicode mode is strictly unicode
@@ -189,7 +447,7 @@ class SpawnBase(object):
             raise EOF('End Of File (EOF). Empty string style platform.')
 
         s = self._decoder.decode(s, final=False)
-        self._log(s, 'read')
+        self._audit_log_read(s)
         return s
 
     def _pattern_type_err(self, pattern):
@@ -251,7 +509,8 @@ class SpawnBase(object):
                 self._pattern_type_err(p)
         return compiled_pattern_list
 
-    def expect(self, pattern, timeout=-1, searchwindowsize=-1, async_=False, **kw):
+    def expect(self, pattern, timeout=-1, searchwindowsize=-1, async_=False,
+               private=False, **kw):
         '''This seeks through the stream until a pattern is matched. The
         pattern is overloaded and may take several types. The pattern can be a
         StringType, EOF, a compiled re, or a list of any of those types.
@@ -344,18 +603,25 @@ class SpawnBase(object):
         With this non-blocking form::
 
             index = yield from p.expect(patterns, async_=True)
+
+        If the spawn was created with ``audit_expect=True``, pass
+        ``private=True`` to keep the output consumed by this wait out of
+        ``logfile`` and ``logfile_read`` (and, on timeout, the output
+        already read but not consumed). See the ``audit_expect``
+        documentation page for the full audit and transaction semantics.
         '''
         if 'async' in kw:
             async_ = kw.pop('async')
         if kw:
             raise TypeError("Unknown keyword arguments: {}".format(kw))
 
+        self._validate_private(private, self.audit_expect)
         compiled_pattern_list = self.compile_pattern_list(pattern)
         return self.expect_list(compiled_pattern_list,
-                timeout, searchwindowsize, async_)
+                timeout, searchwindowsize, async_, private)
 
     def expect_list(self, pattern_list, timeout=-1, searchwindowsize=-1,
-                    async_=False, **kw):
+                    async_=False, private=False, **kw):
         '''This takes a list of compiled regular expressions and returns the
         index into the pattern_list that matched the child output. The list may
         also contain EOF or TIMEOUT(which are not compiled regular
@@ -367,7 +633,14 @@ class SpawnBase(object):
 
         Like :meth:`expect`, passing ``async_=True`` will make this return an
         asyncio coroutine.
+
+        If ``private=True`` is passed (only available when the spawn was
+        created with ``audit_expect=True``), the output consumed by this
+        wait is never written to ``logfile`` or ``logfile_read``; on
+        timeout or async cancellation, output already read but not consumed
+        is suppressed as well.
         '''
+        self._validate_private(private, self.audit_expect)
         if timeout == -1:
             timeout = self.timeout
         if 'async' in kw:
@@ -375,7 +648,8 @@ class SpawnBase(object):
         if kw:
             raise TypeError("Unknown keyword arguments: {}".format(kw))
 
-        exp = Expecter(self, searcher_re(pattern_list), searchwindowsize)
+        exp = Expecter(self, searcher_re(pattern_list), searchwindowsize,
+                       private=private)
         if async_:
             from ._async import expect_async
             return expect_async(exp, timeout)
@@ -383,7 +657,7 @@ class SpawnBase(object):
             return exp.expect_loop(timeout)
 
     def expect_exact(self, pattern_list, timeout=-1, searchwindowsize=-1,
-                     async_=False, **kw):
+                     async_=False, private=False, **kw):
 
         '''This is similar to expect(), but uses plain string matching instead
         of compiled regular expressions in 'pattern_list'. The 'pattern_list'
@@ -399,7 +673,11 @@ class SpawnBase(object):
 
         Like :meth:`expect`, passing ``async_=True`` will make this return an
         asyncio coroutine.
+
+        The ``private`` keyword works as in :meth:`expect` and requires the
+        spawn to have been created with ``audit_expect=True``.
         '''
+        self._validate_private(private, self.audit_expect)
         if timeout == -1:
             timeout = self.timeout
         if 'async' in kw:
@@ -424,7 +702,8 @@ class SpawnBase(object):
             self._pattern_type_err(pattern_list)
         pattern_list = [prepare_pattern(p) for p in pattern_list]
 
-        exp = Expecter(self, searcher_string(pattern_list), searchwindowsize)
+        exp = Expecter(self, searcher_string(pattern_list), searchwindowsize,
+                       private=private)
         if async_:
             from ._async import expect_async
             return expect_async(exp, timeout)

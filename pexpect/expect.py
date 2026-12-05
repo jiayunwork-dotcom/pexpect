@@ -3,9 +3,12 @@ import time
 from .exceptions import EOF, TIMEOUT
 
 class Expecter(object):
-    def __init__(self, spawn, searcher, searchwindowsize=-1):
+    def __init__(self, spawn, searcher, searchwindowsize=-1, private=False):
         self.spawn = spawn
         self.searcher = searcher
+        # A private wait's consumed output is never logged (audit mode only;
+        # validation guarantees private=True implies spawn.audit_expect).
+        self.private = private
         # A value of -1 means to use the figure from spawn, which should
         # be None or a positive number.
         if searchwindowsize == -1:
@@ -31,6 +34,9 @@ class Expecter(object):
             spawn.after = window[searcher.start:searcher.end]
             spawn.match = searcher.match
             spawn.match_index = index
+            # The span consumed from the start of the pending output
+            # through the end of the hit is exactly before + after.
+            spawn._audit_consume(spawn.before + spawn.after, self.private)
             # Found a match
             return index
         elif self.searchwindowsize or self.lookback:
@@ -74,6 +80,9 @@ class Expecter(object):
         spawn = self.spawn
         freshlen = len(data)
         spawn._before.write(data)
+        # Keep the audit privacy mask / transaction stream in sync with the
+        # canonical _before buffer.
+        spawn._audit_data_written(data)
         if not self.searchwindowsize:
             if self.lookback:
                 # search lookback + new data.
@@ -104,6 +113,9 @@ class Expecter(object):
         spawn._buffer = spawn.buffer_type()
         spawn._before = spawn.buffer_type()
         spawn.after = EOF
+        # EOF consumes all remaining output, whether EOF is returned as an
+        # index below or raised as an exception.
+        spawn._audit_consume(spawn.before, self.private)
         index = self.searcher.eof_index
         if index >= 0:
             spawn.match = EOF
@@ -126,6 +138,9 @@ class Expecter(object):
 
         spawn.before = spawn._before.getvalue()
         spawn.after = TIMEOUT
+        # Timeout never consumes; a private timeout suppresses the output
+        # already read but still pending.
+        spawn._audit_timeout(self.private)
         index = self.searcher.timeout_index
         if index >= 0:
             spawn.match = TIMEOUT
@@ -166,7 +181,13 @@ class Expecter(object):
                 if (timeout is not None) and (timeout < 0):
                     return self.timeout()
                 # Still have time left, so read more data
-                incoming = spawn.read_nonblocking(spawn.maxread, timeout)
+                # Mark this as Expecter-driven read so the audit
+                # transaction's direct-read guard does not reject it.
+                spawn._audit_expect_read_active = True
+                try:
+                    incoming = spawn.read_nonblocking(spawn.maxread, timeout)
+                finally:
+                    spawn._audit_expect_read_active = False
                 if self.spawn.delayafterread is not None:
                     time.sleep(self.spawn.delayafterread)
                 idx = self.new_data(incoming)

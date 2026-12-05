@@ -12,6 +12,7 @@ spawn class
    .. automethod:: expect
    .. automethod:: expect_exact
    .. automethod:: expect_list
+   .. automethod:: begin_expect_audit
    .. automethod:: compile_pattern_list
    .. automethod:: send
    .. automethod:: sendline
@@ -92,6 +93,18 @@ child process, and its expect methods can accept ascii-only unicode strings.
 
    - Bytes mode works with ``str`` on Python 2, and :class:`bytes` on Python 3,
    - Unicode mode works with ``unicode`` on Python 2, and :class:`str` on Python 3.
+
+Expect audit transactions
+`````````````````````````
+
+The ``audit_expect=True`` constructor switch enables private waits
+(``private=True`` on :meth:`spawn.expect`, :meth:`spawn.expect_exact` and
+:meth:`spawn.expect_list`) and branch-probe transactions started with
+:meth:`spawn.begin_expect_audit`. See :doc:`../audit_expect` for the full
+guide and semantics.
+
+.. autoclass:: pexpect.audit.ExpectAuditTransaction
+   :members: commit, rollback, __enter__, __exit__
 
 run function
 ------------

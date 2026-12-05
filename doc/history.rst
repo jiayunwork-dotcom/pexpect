@@ -4,6 +4,18 @@ History
 Releases
 --------
 
+Version 4.10 (development)
+``````````````````````````
+
+* Add opt-in expect audit support: ``spawn(..., audit_expect=True)`` plus
+  ``private=True`` on ``expect``/``expect_exact``/``expect_list`` for
+  output that must never reach the read logs, and
+  ``spawn.begin_expect_audit()`` transactions with ``commit()``/
+  ``rollback()`` for tentatively probing and withdrawing conversation
+  branches. Works in bytes and text modes and with synchronous and
+  asynchronous waits (including async cancellation). See
+  :doc:`audit_expect` and ``tests/test_audit.py``.
+
 Version 4.9
 ```````````
 * Add support for Python 3.12 (:ghpull:`769`).

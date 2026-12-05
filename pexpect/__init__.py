@@ -75,6 +75,7 @@ PY3 = (sys.version_info[0] >= 3)
 from .exceptions import ExceptionPexpect, EOF, TIMEOUT
 from .utils import split_command_line, which, is_executable_file
 from .expect import Expecter, searcher_re, searcher_string
+from .audit import ExpectAuditTransaction
 
 if sys.platform != 'win32':
     # On Unix, these are available at the top level for backwards compatibility
@@ -84,7 +85,8 @@ if sys.platform != 'win32':
 __version__ = '4.9.0'
 __revision__ = ''
 __all__ = ['ExceptionPexpect', 'EOF', 'TIMEOUT', 'spawn', 'spawnu', 'run', 'runu',
-           'which', 'split_command_line', '__version__', '__revision__']
+           'which', 'split_command_line', '__version__', '__revision__',
+           'ExpectAuditTransaction']
 
 
 

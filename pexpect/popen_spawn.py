@@ -20,10 +20,11 @@ from .utils import string_types
 class PopenSpawn(SpawnBase):
     def __init__(self, cmd, timeout=30, maxread=2000, searchwindowsize=None,
                  logfile=None, cwd=None, env=None, encoding=None,
-                 codec_errors='strict', preexec_fn=None):
+                 codec_errors='strict', preexec_fn=None, audit_expect=False):
         super(PopenSpawn, self).__init__(timeout=timeout, maxread=maxread,
                 searchwindowsize=searchwindowsize, logfile=logfile,
-                encoding=encoding, codec_errors=codec_errors)
+                encoding=encoding, codec_errors=codec_errors,
+                audit_expect=audit_expect)
 
         # Note that `SpawnBase` initializes `self.crlf` to `\r\n`
         # because the default behaviour for a PTY is to convert
@@ -63,6 +64,9 @@ class PopenSpawn(SpawnBase):
     _read_reached_eof = False
 
     def read_nonblocking(self, size, timeout):
+        # Direct caller reads are forbidden while an audit transaction is
+        # open; Expecter sets the internal-read flag around its own call.
+        self._audit_check_direct_read()
         buf = self._buf
         if self._read_reached_eof:
             # We have already finished reading. Use up any buffered data,
@@ -94,7 +98,7 @@ class PopenSpawn(SpawnBase):
 
         r, self._buf = buf[:size], buf[size:]
 
-        self._log(r, 'read')
+        self._audit_log_read(r)
         return r
 
     def _read_incoming(self):

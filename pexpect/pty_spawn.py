@@ -37,7 +37,7 @@ class spawn(SpawnBase):
                  searchwindowsize=None, logfile=None, cwd=None, env=None,
                  ignore_sighup=False, echo=True, preexec_fn=None,
                  encoding=None, codec_errors='strict', dimensions=None,
-                 use_poll=False):
+                 use_poll=False, audit_expect=False):
         '''This is the constructor. The command parameter may be a string that
         includes a command and any arguments to the command. For example::
 
@@ -185,9 +185,19 @@ class spawn(SpawnBase):
 
         The use_poll attribute enables using select.poll() over select.select()
         for socket handling. This is handy if your system could have > 1024 fds
+
+        The ``audit_expect`` keyword (default ``False``) opts in to deferred
+        read logging and the expect-audit transaction / private-wait API. It
+        must be a plain :class:`bool`; any other type raises
+        :class:`ValueError` before the child is started. When enabled,
+        ``expect``/``expect_exact``/``expect_list`` accept ``private=True`` to
+        keep consumed output out of the logs, and
+        :meth:`begin_expect_audit` starts a tentative probe that can be
+        committed or rolled back. See :doc:`audit_expect` for a guide.
         '''
         super(spawn, self).__init__(timeout=timeout, maxread=maxread, searchwindowsize=searchwindowsize,
-                                    logfile=logfile, encoding=encoding, codec_errors=codec_errors)
+                                    logfile=logfile, encoding=encoding, codec_errors=codec_errors,
+                                    audit_expect=audit_expect)
         self.STDIN_FILENO = pty.STDIN_FILENO
         self.STDOUT_FILENO = pty.STDOUT_FILENO
         self.STDERR_FILENO = pty.STDERR_FILENO
@@ -321,6 +331,11 @@ class spawn(SpawnBase):
         the child is terminated (SIGKILL is sent if the child ignores SIGHUP
         and SIGINT). '''
 
+        # Closing withdraws any unfinished expect-audit probe: its held
+        # logs are discarded and the transaction ends (commit/rollback on
+        # it afterwards raise RuntimeError).
+        self._audit_close()
+
         self.flush()
         with _wrap_ptyprocess_err():
             # PtyProcessError may be raised if it is not possible to terminate
@@ -438,6 +453,12 @@ class spawn(SpawnBase):
 
         This is a wrapper around os.read(). It uses select.select() or
         select.poll() to implement the timeout. '''
+
+        # Callers driving an expect-audit transaction must go through the
+        # expect family; a direct read here would bypass the probe's
+        # snapshot/log accounting. Expecter sets the internal-read flag
+        # around its own call.
+        self._audit_check_direct_read()
 
         if self.closed:
             raise ValueError('I/O operation on closed file.')

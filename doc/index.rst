@@ -32,6 +32,7 @@ Contents:
 
    install
    overview
+   audit_expect
    api/index
    examples
    FAQ
