@@ -12,6 +12,10 @@ SocketSpawn class
    .. automethod:: __init__
    .. automethod:: isalive
    .. automethod:: close
+   .. automethod:: send
+   .. automethod:: sendline
+   .. automethod:: enable_send_audit
+   .. automethod:: flush_send_audit
 
    .. method:: expect
                expect_exact

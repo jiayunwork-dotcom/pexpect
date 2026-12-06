@@ -33,6 +33,7 @@ Contents:
    install
    overview
    audit_expect
+   send_audit
    api/index
    examples
    FAQ

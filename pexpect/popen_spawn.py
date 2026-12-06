@@ -133,29 +133,50 @@ class PopenSpawn(SpawnBase):
         for s in sequence:
             self.send(s)
 
+    def _transport_write(self, b):
+        """One write to the subprocess stdin pipe; returns bytes accepted."""
+        if PY3:
+            return self.proc.stdin.write(b)
+        else:  # analysis:ignore
+            # On Python 2, .write() returns None; assume the raw pipe
+            # write accepted the whole encoded payload.
+            self.proc.stdin.write(b)
+            return len(b)
+
     def send(self, s):
         '''Send data to the subprocess' stdin.
 
         Returns the number of bytes written.
         '''
         s = self._coerce_send_string(s)
+        return self._send_coerced(s)
+
+    def _send_coerced(self, s):
+        """Log, encode and transport one already-coerced send string."""
         self._log(s, 'send')
 
         b = self._encoder.encode(s, final=False)
-        if PY3:
-            return self.proc.stdin.write(b)
-        else:
-            # On Python 2, .write() returns None, so we return the length of
-            # bytes written ourselves. This assumes they all got written.
-            self.proc.stdin.write(b)
-            return len(b)
+        if self._send_audit is not None:
+            # Audited path: one write of the complete encoded payload; the
+            # accepted prefix is returned and recorded.
+            return self._send_audit_write(b, self._transport_write)
+        return self._transport_write(b)
 
     def sendline(self, s=''):
         '''Wraps send(), sending string ``s`` to child process, with os.linesep
         automatically appended. Returns number of bytes written. '''
 
-        n = self.send(s)
-        return n + self.send(self.linesep)
+        s = self._coerce_send_string(s)
+        if self._send_audit is None:
+            # Historical behavior: body and line separator are two separate
+            # send() calls (two log records and two transport writes), and
+            # their accepted counts are summed.
+            n = self._send_coerced(s)
+            return n + self._send_coerced(self.linesep)
+        # With send audit enabled the body and its line separator are one
+        # send: a single encoding, quota check, transport write and audit
+        # record.
+        return self._send_coerced(s + self.linesep)
 
     def wait(self):
         '''Wait for the subprocess to finish.

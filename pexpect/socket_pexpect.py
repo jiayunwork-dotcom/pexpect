@@ -84,12 +84,23 @@ class SocketSpawn(SpawnBase):
         """ Alive if the fileno is valid """
         return self.socket.fileno() >= 0
 
+    def _transport_write(self, b):
+        """One socket send call; returns the number of bytes accepted."""
+        return self.socket.send(b)
+
     def send(self, s) -> int:
         """Write to socket, return number of bytes written"""
         s = self._coerce_send_string(s)
         self._log(s, "send")
 
         b = self._encoder.encode(s, final=False)
+        if self._send_audit is not None:
+            # Audited path uses a single send() so a short write is
+            # observable and only the accepted prefix is audited; the
+            # remainder is not retried automatically.
+            return self._send_audit_write(b, self._transport_write)
+        # Historical path: sendall() pushes the whole encoded payload and
+        # the reported count is the full encoded length.
         self.socket.sendall(b)
         return len(b)
 

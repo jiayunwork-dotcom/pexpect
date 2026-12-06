@@ -102,13 +102,19 @@ class fdspawn(SpawnBase):
     # These four methods are left around for backwards compatibility, but not
     # documented as part of fdpexpect. You're encouraged to use os.write
     # directly.
+    def _transport_write(self, b):
+        """One write to the managed file descriptor; returns bytes written."""
+        return os.write(self.child_fd, b)
+
     def send(self, s):
         "Write to fd, return number of bytes written"
         s = self._coerce_send_string(s)
         self._log(s, 'send')
 
         b = self._encoder.encode(s, final=False)
-        return os.write(self.child_fd, b)
+        if self._send_audit is not None:
+            return self._send_audit_write(b, self._transport_write)
+        return self._transport_write(b)
 
     def sendline(self, s):
         "Write to fd with trailing newline, return number of bytes written"

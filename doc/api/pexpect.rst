@@ -13,6 +13,8 @@ spawn class
    .. automethod:: expect_exact
    .. automethod:: expect_list
    .. automethod:: begin_expect_audit
+   .. automethod:: enable_send_audit
+   .. automethod:: flush_send_audit
    .. automethod:: compile_pattern_list
    .. automethod:: send
    .. automethod:: sendline
@@ -105,6 +107,21 @@ guide and semantics.
 
 .. autoclass:: pexpect.audit.ExpectAuditTransaction
    :members: commit, rollback, __enter__, __exit__
+
+Send audit (actual bytes sent)
+``````````````````````````````
+
+The opt-in send audit records only the prefix each transport write
+actually accepted and delivers it to a caller-supplied sink via
+:meth:`spawn.flush_send_audit`. It is available on :class:`spawn`,
+:class:`~pexpect.popen_spawn.PopenSpawn` and
+:class:`~pexpect.socket_pexpect.SocketSpawn`. See :doc:`../send_audit`
+for the full semantics, credit bound and concurrency rules. The two
+methods are listed with :class:`spawn` above and are inherited by the
+other spawn classes.
+
+.. autoclass:: pexpect.send_audit.SendAudit
+   :members:
 
 run function
 ------------

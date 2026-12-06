@@ -587,6 +587,14 @@ class spawn(SpawnBase):
         self._log(s, 'send')
 
         b = self._encoder.encode(s, final=False)
+        if self._send_audit is not None:
+            # Audited path: exactly one write; the accepted prefix is
+            # returned and recorded by the send audit.
+            return self._send_audit_write(b, self._transport_write)
+        return self._transport_write(b)
+
+    def _transport_write(self, b):
+        """One low-level write to the pty master; returns bytes accepted."""
         return os.write(self.child_fd, b)
 
     def sendline(self, s=''):

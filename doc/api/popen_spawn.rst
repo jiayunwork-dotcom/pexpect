@@ -11,6 +11,8 @@ PopenSpawn class
    .. automethod:: __init__
    .. automethod:: send
    .. automethod:: sendline
+   .. automethod:: enable_send_audit
+   .. automethod:: flush_send_audit
    .. automethod:: write
    .. automethod:: writelines
    .. automethod:: kill

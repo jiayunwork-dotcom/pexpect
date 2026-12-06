@@ -16,6 +16,17 @@ Version 4.10 (development)
   asynchronous waits (including async cancellation). See
   :doc:`audit_expect` and ``tests/test_audit.py``.
 
+* Add opt-in send audit support to ``pexpect.spawn``, ``PopenSpawn`` and
+  ``SocketSpawn``: ``enable_send_audit(sink, max_pending)`` records only
+  the prefix each transport write actually accepted (including short
+  writes splitting a multi-byte character), and
+  ``flush_send_audit()`` delivers the unacknowledged bytes to the sink in
+  send order with prefix-only confirmation. A bounded pending credit raises
+  ``BlockingIOError`` before an over-quota write, and a lock serializes
+  concurrent sends so bytes cannot interleave or exceed the limit. The
+  ordinary send logs and the control-character send methods are unchanged.
+  See :doc:`send_audit` and ``tests/test_send_audit.py``.
+
 Version 4.9
 ```````````
 * Add support for Python 3.12 (:ghpull:`769`).

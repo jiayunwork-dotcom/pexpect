@@ -7,6 +7,7 @@ import errno
 from .exceptions import ExceptionPexpect, EOF, TIMEOUT
 from .expect import Expecter, searcher_string, searcher_re
 from .audit import ExpectAuditTransaction
+from .send_audit import SendAudit
 
 PY3 = (sys.version_info[0] >= 3)
 text_type = str if PY3 else unicode
@@ -146,6 +147,14 @@ class SpawnBase(object):
         # call (so its own read_nonblocking() may bypass the direct-read
         # guard that applies while a transaction is open).
         self._audit_expect_read_active = False
+
+        # ---- send audit machinery -------------------------------------
+        # The SendAudit manager installed by enable_send_audit(), or None
+        # when byte-level send auditing is off.  When None the send paths
+        # take their historical, unchanged code paths (including full
+        # command logging and transport-specific writes such as
+        # socket.sendall).
+        self._send_audit = None
 
     def _log(self, s, direction):
         if self.logfile is not None:
@@ -390,6 +399,96 @@ class SpawnBase(object):
             # The transaction may have been ended concurrently; just make
             # sure the spawn no longer references it.
             self._audit_tx = None
+
+    # ------------------------------------------------------------------
+    # Send audit (actual-transport-byte accounting)
+    #
+    # Unlike logfile_send, which records the whole string handed to
+    # send()/sendline() before the transport write, the send audit only
+    # accounts for the prefix the transport actually accepts.  The
+    # SendAudit manager queues those prefixes and delivers them in send
+    # order to a user sink when flush_send_audit() is called.  The feature
+    # is strictly opt-in: with _send_audit is None every send path is the
+    # historical one.
+    # ------------------------------------------------------------------
+
+    def enable_send_audit(self, sink, max_pending):
+        """Enable byte-level auditing of ``send``/``sendline`` traffic.
+
+        ``sink`` must be callable.  It is invoked by
+        :meth:`flush_send_audit` with one ``bytes`` argument holding the
+        unacknowledged bytes finished sending since the previous flush, in
+        send order, and must return the number of leading bytes it
+        accepted (a prefix).  The accepted prefix is not delivered again;
+        the remainder is offered again on the next flush.
+
+        ``max_pending`` is a positive integer (a :class:`bool` is rejected
+        even though ``bool`` is an ``int`` subclass) bounding the total
+        number of bytes that are already written but not yet acknowledged
+        plus the full encoded size of a send currently in flight.  A send
+        that does not fit raises :class:`BlockingIOError` before touching
+        the transport.
+
+        Returns ``None``.  Raises :class:`TypeError` if ``sink`` is not
+        callable, :class:`ValueError` if ``max_pending`` is not a positive
+        integer (booleans included), and :class:`RuntimeError` if send
+        auditing is already enabled on this instance.
+        """
+        if self._send_audit is not None:
+            raise RuntimeError(
+                "send audit has already been enabled on this %s; "
+                "enable_send_audit() may be called at most once per "
+                "instance" % type(self).__name__)
+        if not callable(sink):
+            raise TypeError(
+                "send audit sink must be callable (a function or other "
+                "callable object accepting bytes and returning the number "
+                "of prefix bytes accepted), got %s: %r"
+                % (type(sink).__name__, sink))
+        if (isinstance(max_pending, bool)
+                or not isinstance(max_pending, int)
+                or max_pending <= 0):
+            raise ValueError(
+                "max_pending must be a positive integer (booleans are not "
+                "accepted), got %s: %r"
+                % (type(max_pending).__name__, max_pending))
+        self._send_audit = SendAudit(sink, max_pending)
+        return None
+
+    def flush_send_audit(self):
+        """Deliver queued actually-written send bytes to the audit sink.
+
+        Takes the bytes whose sends had finished and were still
+        unacknowledged at the start of the call, hands them to the sink as
+        one ``bytes`` batch in send order, and returns the number of bytes
+        the sink acknowledged (its returned prefix count).  Returns ``0``
+        when there is nothing to deliver.  A sink that acknowledges only a
+        prefix leaves the remainder queued for the next call; a sink
+        exception propagates unchanged and acknowledges nothing.
+
+        Raises :class:`RuntimeError` if send auditing was never enabled or
+        if another flush round is already in progress.  Sends are not
+        blocked while the sink runs; bytes sent during a flush wait for
+        the next round.
+        """
+        audit = self._send_audit
+        if audit is None:
+            raise RuntimeError(
+                "flush_send_audit() requires enable_send_audit(sink, "
+                "max_pending) to have been called on this %s first"
+                % type(self).__name__)
+        return audit.flush()
+
+    def _send_audit_write(self, encoded, transport_write):
+        """Route one encoded send through the audit manager.
+
+        ``transport_write`` is the subclass-specific single write call
+        (``os.write``, ``stdin.write`` or ``socket.send``).  The manager
+        applies the pending credit bound, invokes the write exactly once
+        under the send serialization lock, records only the accepted
+        prefix and returns the accepted byte count.
+        """
+        return self._send_audit.send_bytes(encoded, transport_write)
 
     # For backwards compatibility, in bytes mode (when encoding is None)
     # unicode is accepted for send and expect. Unicode mode is strictly unicode
