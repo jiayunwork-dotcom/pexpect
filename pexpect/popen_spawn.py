@@ -15,12 +15,22 @@ except ImportError:
 
 from .spawnbase import SpawnBase, PY3
 from .exceptions import EOF
+from .process_group import (
+    ProcessGroupMixin,
+    validate_own_process_group,
+    child_set_own_process_group,
+)
 from .utils import string_types
 
-class PopenSpawn(SpawnBase):
+class PopenSpawn(ProcessGroupMixin, SpawnBase):
     def __init__(self, cmd, timeout=30, maxread=2000, searchwindowsize=None,
                  logfile=None, cwd=None, env=None, encoding=None,
-                 codec_errors='strict', preexec_fn=None, audit_expect=False):
+                 codec_errors='strict', preexec_fn=None, audit_expect=False,
+                 own_process_group=False):
+        # Validate the opt-in switch before subprocess.Popen starts anything.
+        validate_own_process_group(own_process_group, preexec_fn)
+        self._process_group_init(own_process_group)
+
         super(PopenSpawn, self).__init__(timeout=timeout, maxread=maxread,
                 searchwindowsize=searchwindowsize, logfile=logfile,
                 encoding=encoding, codec_errors=codec_errors,
@@ -38,9 +48,15 @@ class PopenSpawn(SpawnBase):
         else:
             self.crlf = self.string_type (os.linesep)
 
+        # With own_process_group=True the caller preexec_fn is None
+        # (validated above); install the callback that puts the child in
+        # its own process group (pgid == child pid).
+        effective_preexec = (child_set_own_process_group
+                             if own_process_group else preexec_fn)
+
         kwargs = dict(bufsize=0, stdin=subprocess.PIPE,
                       stderr=subprocess.STDOUT, stdout=subprocess.PIPE,
-                      cwd=cwd, preexec_fn=preexec_fn, env=env)
+                      cwd=cwd, preexec_fn=effective_preexec, env=env)
 
         if sys.platform == 'win32':
             startupinfo = subprocess.STARTUPINFO()
@@ -53,6 +69,7 @@ class PopenSpawn(SpawnBase):
 
         self.proc = subprocess.Popen(cmd, **kwargs)
         self.pid = self.proc.pid
+        self._process_group_attach(self.pid)
         self.closed = False
         self._buf = self.string_type()
 

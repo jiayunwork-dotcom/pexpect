@@ -48,6 +48,7 @@ Controlling the child process
 
    .. automethod:: kill
    .. automethod:: terminate
+   .. automethod:: terminate_group
    .. automethod:: isalive
    .. automethod:: wait
    .. automethod:: close

@@ -14,6 +14,7 @@ PopenSpawn class
    .. automethod:: write
    .. automethod:: writelines
    .. automethod:: kill
+   .. automethod:: terminate_group
    .. automethod:: sendeof
    .. automethod:: wait
    

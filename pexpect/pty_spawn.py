@@ -12,6 +12,11 @@ from ptyprocess.ptyprocess import use_native_pty_fork
 
 from .exceptions import ExceptionPexpect, EOF, TIMEOUT
 from .spawnbase import SpawnBase
+from .process_group import (
+    ProcessGroupMixin,
+    validate_own_process_group,
+    child_set_own_process_group,
+)
 from .utils import (
     which, split_command_line, select_ignore_interrupts, poll_ignore_interrupts
 )
@@ -26,7 +31,7 @@ def _wrap_ptyprocess_err():
 
 PY3 = (sys.version_info[0] >= 3)
 
-class spawn(SpawnBase):
+class spawn(ProcessGroupMixin, SpawnBase):
     '''This is the main class interface for Pexpect. Use this class to start
     and control child applications. '''
 
@@ -37,7 +42,7 @@ class spawn(SpawnBase):
                  searchwindowsize=None, logfile=None, cwd=None, env=None,
                  ignore_sighup=False, echo=True, preexec_fn=None,
                  encoding=None, codec_errors='strict', dimensions=None,
-                 use_poll=False, audit_expect=False):
+                 use_poll=False, audit_expect=False, own_process_group=False):
         '''This is the constructor. The command parameter may be a string that
         includes a command and any arguments to the command. For example::
 
@@ -194,7 +199,26 @@ class spawn(SpawnBase):
         keep consumed output out of the logs, and
         :meth:`begin_expect_audit` starts a tentative probe that can be
         committed or rolled back. See :doc:`audit_expect` for a guide.
+
+        The ``own_process_group`` keyword (default ``False``) is Linux-only.
+        When ``True`` the command is started in an exclusive process group
+        whose id is the child pid, so descendants that outlive the direct
+        child still belong to the same group and can be cleaned up together
+        with :meth:`terminate_group` (SIGKILL the whole group). It must be a
+        plain :class:`bool`; enabling it off Linux or together with a
+        non-``None`` ``preexec_fn`` raises :class:`ValueError` before the
+        child is started. When enabled, :meth:`close` defaults to killing the
+        whole group and closing the terminal, while ``close(force=False)``
+        raises :class:`ValueError`. The direct child is still the only
+        process waited on by :meth:`wait` and reported by :meth:`isalive`;
+        after the direct child exits, output written later by surviving group
+        descendants remains readable until the pty channel reaches EOF.
+        See :doc:`process_group` and ``examples/process_group_pty_cleanup.py``.
         '''
+        # Validate the opt-in switch before anything is forked/execed.
+        validate_own_process_group(own_process_group, preexec_fn)
+        self._process_group_init(own_process_group)
+
         super(spawn, self).__init__(timeout=timeout, maxread=maxread, searchwindowsize=searchwindowsize,
                                     logfile=logfile, encoding=encoding, codec_errors=codec_errors,
                                     audit_expect=audit_expect)
@@ -293,13 +317,22 @@ class spawn(SpawnBase):
         assert self.pid is None, 'The pid member must be None.'
         assert self.command is not None, 'The command member must not be None.'
 
-        kwargs = {'echo': self.echo, 'preexec_fn': preexec_fn}
+        # When own_process_group is enabled the caller's preexec_fn is
+        # guaranteed to be None (validated in __init__); pexpect installs
+        # the group-setup callback instead.  For the pty backend the child
+        # is already its own session/group leader after pty.fork(), so the
+        # callback only makes the intent explicit and tolerates EPERM.
+        group_preexec = (child_set_own_process_group
+                         if self.own_process_group else None)
+        base_preexec = group_preexec if group_preexec is not None else preexec_fn
+
+        kwargs = {'echo': self.echo, 'preexec_fn': base_preexec}
         if self.ignore_sighup:
             def preexec_wrapper():
                 "Set SIGHUP to be ignored, then call the real preexec_fn"
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
-                if preexec_fn is not None:
-                    preexec_fn()
+                if base_preexec is not None:
+                    base_preexec()
             kwargs['preexec_fn'] = preexec_wrapper
 
         if dimensions is not None:
@@ -315,6 +348,7 @@ class spawn(SpawnBase):
 
         self.pid = self.ptyproc.pid
         self.child_fd = self.ptyproc.fd
+        self._process_group_attach(self.pid)
 
 
         self.terminated = False
@@ -329,7 +363,16 @@ class spawn(SpawnBase):
         calling close() more than once is valid. This emulates standard Python
         behavior with files. Set force to True if you want to make sure that
         the child is terminated (SIGKILL is sent if the child ignores SIGHUP
-        and SIGINT). '''
+        and SIGINT).
+
+        When the spawn was created with ``own_process_group=True``,
+        ``close(force=True)`` (the default) first calls
+        :meth:`terminate_group` to SIGKILL the whole exclusive process group
+        -- including descendants that outlived the direct child -- and then
+        closes the pseudo-terminal. In that mode ``close(force=False)`` is
+        rejected with :class:`ValueError` because graceful per-child
+        termination cannot clean up the group. With the switch disabled the
+        historical ``force`` behavior is unchanged. '''
 
         # Closing withdraws any unfinished expect-audit probe: its held
         # logs are discarded and the transaction ends (commit/rollback on
@@ -337,10 +380,28 @@ class spawn(SpawnBase):
         self._audit_close()
 
         self.flush()
+
+        if self.own_process_group:
+            if not force:
+                raise ValueError(
+                    'close(force=False) is not supported when this spawn '
+                    'was created with own_process_group=True; call '
+                    'close() (the default force=True) to SIGKILL the whole '
+                    'process group and close the terminal, or call '
+                    'terminate_group() explicitly')
+            # End the exclusive group first (SIGKILL, including descendants
+            # that outlived the direct child), then close the pty terminal.
+            # terminate_group() is idempotent, so a prior explicit call is
+            # harmless.
+            self.terminate_group()
+            close_force = True
+        else:
+            close_force = force
+
         with _wrap_ptyprocess_err():
             # PtyProcessError may be raised if it is not possible to terminate
             # the child.
-            self.ptyproc.close(force=force)
+            self.ptyproc.close(force=close_force)
         self.isalive()  # Update exit status from ptyproc
         self.child_fd = -1
         self.closed = True
@@ -496,13 +557,20 @@ class spawn(SpawnBase):
         if timeout == -1:
             timeout = self.timeout
 
-        if not self.isalive():
+        if not self.own_process_group and not self.isalive():
             # The process is dead, but there may or may not be data
             # available to read. Note that some systems such as Solaris
             # do not give an EOF when the child dies. In fact, you can
             # still try to read from the child_fd -- it will block
             # forever or until TIMEOUT. For that reason, it's important
             # to do this check before calling select() with timeout.
+            #
+            # When own_process_group is enabled the direct child may have
+            # exited while group descendants still hold the pty slave; the
+            # channel stays open and may still deliver their output, so we
+            # must not synthesize EOF from the direct child's death. Real
+            # EOF is reported by os.read()/select() once every slave holder
+            # (including descendants) has closed the terminal.
             if select(0):
                 return super(spawn, self).read_nonblocking(size)
             self.flag_eof = True
@@ -521,13 +589,16 @@ class spawn(SpawnBase):
         if (timeout != 0) and select(timeout):
             return super(spawn, self).read_nonblocking(size)
 
-        if not self.isalive():
+        if not self.own_process_group and not self.isalive():
             # Some platforms, such as Irix, will claim that their
             # processes are alive; timeout on the select; and
             # then finally admit that they are not alive.
             self.flag_eof = True
             raise EOF('End of File (EOF). Very slow platform.')
         else:
+            # In own_process_group mode a timeout with the direct child
+            # dead simply means no descendant output arrived in time; the
+            # channel may still be open, so this is a normal TIMEOUT.
             raise TIMEOUT('Timeout exceeded.')
 
     def write(self, s):

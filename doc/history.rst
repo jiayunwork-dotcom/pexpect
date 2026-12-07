@@ -16,6 +16,21 @@ Version 4.10 (development)
   asynchronous waits (including async cancellation). See
   :doc:`audit_expect` and ``tests/test_audit.py``.
 
+* Add opt-in exclusive process-group cleanup: ``spawn(...,
+  own_process_group=True)`` and ``PopenSpawn(...,
+  own_process_group=True)`` place the Linux child in its own process group
+  and add ``terminate_group()`` which SIGKILLs the whole group (including
+  descendants that outlived the direct child), idempotently and
+  concurrency-safe with no signal to reused group ids. With the switch
+  enabled ``spawn.close()`` kills the group and closes the terminal while
+  ``close(force=False)`` raises ``ValueError``; ``wait()``/``isalive()``
+  keep tracking only the direct child and ``expect`` continues to read
+  descendant output while the channel stays open. Invalid switch types,
+  enabling off Linux, and combining the switch with ``preexec_fn`` raise
+  ``ValueError`` before startup. See :doc:`process_group` and
+  ``examples/process_group_pty_cleanup.py`` /
+  ``examples/process_group_pipe_cleanup.py``.
+
 Version 4.9
 ```````````
 * Add support for Python 3.12 (:ghpull:`769`).

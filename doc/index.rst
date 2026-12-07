@@ -33,6 +33,7 @@ Contents:
    install
    overview
    audit_expect
+   process_group
    api/index
    examples
    FAQ
